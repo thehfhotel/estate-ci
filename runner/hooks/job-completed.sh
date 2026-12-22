@@ -28,6 +28,11 @@
 #     markers). See "Cache pruning" in runner/README.md for the design, the
 #     levels and the dry run. Skipped entirely when HF_CI_CACHE is unset.
 #
+#  5. Age-gated sweep of the container's own /tmp (hf_tmp_sweep, below): what
+#     jobs and test suites leave there lives in the container's writable layer
+#     for as long as the container does, which on a persistent runner is weeks.
+#     Independent of HF_CI_CACHE. See "Container /tmp sweep" in runner/README.md.
+#
 # Wire it up by mounting the whole runner/hooks directory into the container
 # and pointing ACTIONS_RUNNER_HOOK_JOB_COMPLETED at the script's in-container
 # path — see runner/README.md. The script can also be `source`d (its main flow
@@ -97,6 +102,24 @@
 #   HF_CI_TESTED_TREES_DIR        default $HF_CI_CACHE/shared/tested-trees; must
 #                                 resolve under $HF_CI_CACHE or the prune skips it.
 #   HF_CI_TESTED_TREES_DAYS=30    markers older than this (mtime) are deleted.
+
+# Container /tmp sweep (hf_tmp_sweep; see the function below for the rules).
+# Knobs (all optional env vars):
+#   HF_CI_TMP_SWEEP=0              kill switch.
+#   HF_CI_TMP_MAX_AGE_MIN=1440     a top-level /tmp entry is removed only when
+#                                  nothing in it was modified within this many
+#                                  minutes (default 24 h). Not a positive
+#                                  integer = the default; there is no way to
+#                                  set "delete everything".
+#   HF_CI_TMP_SWEEP_BUDGET_S=30    wall-clock budget for the whole sweep, in
+#                                  seconds; the first run on a long-lived
+#                                  container may have a lot to delete, and the
+#                                  hook must not hold the job. What is left is
+#                                  picked up by the next job's sweep.
+#   HF_CI_TMP_ROOT=/tmp            TEST HOOK, not a tuning knob: the directory
+#                                  to sweep. "/" and symlinks are refused.
+#   PRUNE_DRY_RUN=1                (shared with the cache prune) print what
+#                                  would be removed, delete nothing.
 
 # Shared awk helpers for artifact names. parse(name, mode) splits
 # "<stem>-<hash>[.ext]" at the LAST dash and sets P_ok, P_stem, P_hash, P_ext,
@@ -770,6 +793,104 @@ hf_prune_main >> \"\$HF_CI_CACHE/prune.log\" 2>&1"
 }
 
 # ---------------------------------------------------------------------------
+# Container /tmp sweep
+# ---------------------------------------------------------------------------
+# Jobs and test suites leave mkdtemp directories, tarballs and downloaded
+# binaries in /tmp, and /tmp is part of the container's writable layer, so on a
+# persistent runner it only ever grows (tens of GB over weeks on one host).
+# Nothing else cleans it. This sweeps it after every job, inline: it is one
+# `find` per top-level entry that stops at the first reason to keep that entry,
+# and a wall-clock budget bounds the whole thing. No `du`.
+#
+# What is removed: a TOP-LEVEL entry of $HF_CI_TMP_ROOT (default /tmp; files,
+# directories and symlinks, dot-entries included) that is "old". Old means
+# NOTHING in its whole tree has been modified within HF_CI_TMP_MAX_AGE_MIN
+# minutes. The entry's own mtime alone is not enough for a directory: a
+# directory's mtime only changes when an entry is added to or removed from it
+# directly, so a directory whose files are still being written (a test
+# database dir, a build scratch tree, a download in progress one level down)
+# would look ancient while in use. So a directory is kept when ANY file or
+# directory inside it (itself included) is newer than the threshold, and it is
+# then kept whole, never trimmed from the inside: a half-deleted scratch tree
+# is worse than a stale one, and the whole entry goes on a later sweep once
+# the last write ages out.
+#
+# What is never removed:
+#   - /tmp itself (-mindepth 1), anything on another filesystem (-xdev, a
+#     device check on the entry, and rm --one-file-system), anything that is
+#     not a file, directory or symlink, and any directory that holds a socket
+#     or FIFO anywhere inside. A socket or FIFO is the one kind of /tmp entry a
+#     still-running process holds while its mtime stays at the moment of
+#     creation (a dev server's socket, a runtime's IPC endpoint); removing the
+#     path would cut that process off. Plain files held open are
+#     unaffected by unlinking, so those need no special case.
+#   - anything the sweep cannot prove old: every error leaves the entry alone.
+#
+# Symlinks are never followed: every find is `find -P`, a symlink is judged by
+# its own mtime and removed as a link, and rm does not descend through links.
+#
+# Never fails or delays a job: returns 0 on every path, output is one summary
+# line, and the budget caps the time (each rm runs under `timeout` when
+# available). Does nothing outside the CI runner container, so sourcing this
+# file on a workstation and calling the function is harmless.
+hf_tmp_sweep() {
+  local root="${HF_CI_TMP_ROOT:-/tmp}" age="${HF_CI_TMP_MAX_AGE_MIN:-1440}" budget="${HF_CI_TMP_SWEEP_BUDGET_S:-30}"
+  local dry="${PRUNE_DRY_RUN:-0}" rec rest t dev e rdev real n=0 start left
+  [ "${HF_CI_TMP_SWEEP:-1}" = "0" ] && return 0
+  [ "${HF_CI_RUNNER_CONTAINER:-}" = "1" ] && [ -e /.dockerenv ] || return 0
+  # Numbers: plain positive integers only (a bad value must never turn into 0,
+  # which would make every entry "old").
+  case "$age" in ''|*[!0-9]*) age=1440;; esac
+  [ "${#age}" -le 7 ] || age=1440
+  age=$((10#$age)); [ "$age" -ge 1 ] || age=1440
+  case "$budget" in ''|*[!0-9]*) budget=30;; esac
+  [ "${#budget}" -le 5 ] || budget=30
+  budget=$((10#$budget)); [ "$budget" -ge 1 ] || budget=30
+  # The root: absolute, a real directory (not a link), not "/".
+  case "$root" in /*) ;; *) return 0;; esac
+  [ -d "$root" ] && [ ! -L "$root" ] || return 0
+  real=$(readlink -f -- "$root" 2>/dev/null) || return 0
+  [ -n "$real" ] && [ "$real" != "/" ] || return 0
+  rdev=$(stat -c %d -- "$root" 2>/dev/null) || return 0
+  start=$SECONDS
+  # -printf: type letter, device number, path, NUL-terminated (names may hold
+  # anything but NUL). The path is the last field, so a tab in it is harmless.
+  while IFS= read -r -d '' rec; do
+    t=${rec%%$'\t'*}; rest=${rec#*$'\t'}
+    dev=${rest%%$'\t'*}; e=${rest#*$'\t'}
+    case "$t" in f|d|l) ;; *) continue;; esac
+    [ "$dev" = "$rdev" ] || continue
+    # The keep test: the first recently modified entry, socket or FIFO in the
+    # tree ends the search.
+    if [ -n "$(find -P "$e" -xdev \( -mmin -"$age" -o -type s -o -type p \) -print -quit 2>/dev/null)" ]; then
+      continue
+    fi
+    if [ "$dry" = "1" ]; then
+      echo " tmp-sweep: would remove ${e}"
+      n=$((n + 1))
+      continue
+    fi
+    left=$((budget - (SECONDS - start)))
+    if [ "$left" -le 0 ]; then
+      echo "job-completed hook: tmp sweep stopped after ${budget} s, the rest waits for the next job"
+      break
+    fi
+    if command -v timeout >/dev/null 2>&1; then
+      timeout "$left" rm -rf --one-file-system -- "$e" >/dev/null 2>&1
+    else
+      rm -rf --one-file-system -- "$e" >/dev/null 2>&1
+    fi
+    if [ ! -e "$e" ] && [ ! -L "$e" ]; then n=$((n + 1)); fi
+  done < <(find -P "$root" -xdev -mindepth 1 -maxdepth 1 -printf '%y\t%D\t%p\0' 2>/dev/null)
+  if [ "$dry" = "1" ]; then
+    echo "job-completed hook: tmp sweep (dry run): ${n} top-level entries under ${root} not modified for ${age} min would be removed"
+  else
+    echo "job-completed hook: tmp sweep: removed ${n} top-level entries under ${root} not modified for ${age} min"
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
 # Main flow. Guarded so `source job-completed.sh` only defines the functions.
 # ---------------------------------------------------------------------------
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
@@ -880,6 +1001,8 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   fi
 
   echo "job-completed hook: removed ${secret_removed_count} secret path(s) from HOME (${HOME:-unset})"
+
+  hf_tmp_sweep || true
 
   hf_prune_launch || true
 

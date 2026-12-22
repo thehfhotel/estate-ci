@@ -236,7 +236,8 @@ env var, pointed at the script's path *inside the container*:
 Mount the whole `hooks/` directory, not single files: the hooks source
 `job-row.sh` from their own directory. At the very start the hook writes the
 job's completion row (see "Job rows" below); after the wipe and the credential
-sweep it runs the size-gated cache prune described under "Cache pruning".
+sweep it sweeps the container's `/tmp` ("Container /tmp sweep" below) and runs
+the size-gated cache prune described under "Cache pruning".
 
 The script is deliberately non-fatal (`exit 0` on every path, even a failed
 `rm`) — a hook that fails would fail the job it runs after, which is worse
@@ -268,6 +269,66 @@ and you want the hook to refuse to touch anything outside a known work root.
 Independent of the prefix, the wipe also refuses a workspace that is not an
 absolute path, has fewer than 3 path components, contains a `.` or `..`
 component, or equals the prefix itself, and logs why.
+
+## Container /tmp sweep
+
+`/tmp` inside a runner container is part of the container's writable layer, and
+a persistent runner keeps its container for weeks. Jobs and test suites leave
+`mkdtemp` directories, tarballs and downloaded binaries there, and nothing else
+removes them; on one host this added up to about 20 GB per runner container
+within six weeks. After the credential sweep, `hooks/job-completed.sh` therefore
+sweeps `/tmp` itself (function `hf_tmp_sweep`): inline, in the runner container,
+independent of `HF_CI_CACHE`.
+
+**The rule.** A top-level entry of `/tmp` (file, directory or symlink, dot-entries
+included) is removed only when **nothing in its whole tree** was modified within
+`HF_CI_TMP_MAX_AGE_MIN` minutes (default `1440`, 24 hours). For a directory that
+means every file and subdirectory inside it, not just its own mtime: a
+directory's mtime changes only when an entry is added or removed directly in it,
+so a scratch tree that is still being written one level down would look ancient.
+A directory with any recent descendant is kept whole, never trimmed from the
+inside, and goes on a later sweep once its last write is old enough.
+
+**What it never touches.** `/tmp` itself; anything on another filesystem
+(`find -xdev`, a device check and `rm --one-file-system`); anything that is not a
+file, directory or symlink; and any directory that holds a socket or FIFO
+anywhere inside, because a still-running process may be using that endpoint
+while its mtime stays at the moment of creation. Symlinks are never followed
+(`find -P`; a link is judged by its own mtime and removed as a link). Anything
+the sweep cannot prove old is left alone.
+
+**Cost and safety.** One `find` per top-level entry that stops at the first
+reason to keep it, no `du`, a wall-clock budget (`HF_CI_TMP_SWEEP_BUDGET_S`, 30
+seconds; each delete also runs under `timeout`) so the first sweep on a bloated
+container cannot hold a job, with the remainder left for the next job's sweep.
+It always returns 0, prints one summary line, and does nothing outside the CI
+runner container (same marker and `/.dockerenv` guard as the rest of the hook).
+
+| Knob | Default | Meaning |
+|---|---|---|
+| `HF_CI_TMP_SWEEP=0` | on | kill switch |
+| `HF_CI_TMP_MAX_AGE_MIN` | `1440` | minutes; anything that is not a positive integer falls back to the default |
+| `HF_CI_TMP_SWEEP_BUDGET_S` | `30` | seconds of wall clock for the whole sweep |
+| `HF_CI_TMP_ROOT` | `/tmp` | test hook only: the directory to sweep (`/`, relative paths and symlinks are refused) |
+| `PRUNE_DRY_RUN=1` | off | shared with the cache prune: print each entry that would be removed, delete nothing |
+
+Only `/tmp` is swept. The per-user tool caches in the runner user's home
+(`~/.npm`, `~/.cache`, `~/.bun`, ...) are not part of this and keep growing in
+the container layer. The knobs are read from the runner's environment, so changing
+one means recreating the runner containers; the sweep logic itself changes with
+the hook files, which are read from the mounted `hooks/` directory on every job.
+A dry run, without starting any job, in a throwaway container:
+
+```sh
+docker run --rm --user 0:0 --entrypoint bash -e PRUNE_DRY_RUN=1 \
+  -v "$PWD/runner/hooks:/hooks:ro" <runner-image> \
+  -c 'source /hooks/job-completed.sh; hf_tmp_sweep'
+```
+
+`ops/test-tmp-sweep.sh` is the regression test (old and fresh files, the
+directory rule, dot-entries, symlinks that point outside, FIFOs and sockets,
+kill switch, dry run, the age knob and bad values, and the whole hook); like the
+other tests it refuses to run outside a container.
 
 ## Job rows: the job-started and job-completed hooks
 
@@ -525,7 +586,7 @@ docker run --rm --user 0:0 --entrypoint bash \
 Do not run the whole hook on the host to test it: its credential sweep deletes
 the `$HOME` locations listed above.
 
-`ops/test-prune.sh` (and `ops/test-guard.sh`, for the hook guard) are regression tests; both refuse to run outside a container. The prune test checks the rules above: it builds a fake
+`ops/test-prune.sh` (and `ops/test-guard.sh`, for the hook guard, and `ops/test-tmp-sweep.sh`, for the `/tmp` sweep) are regression tests; all refuse to run outside a container. The prune test checks the rules above: it builds a fake
 cargo target dir under `/tmp`, runs the prune on it and checks which variants
 survive (own keep-K, third-party atime, build-script stems, the `noatime`
 fallback and the freed-space counter). It needs GNU `find`, so run it on Linux,
