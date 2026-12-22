@@ -1,0 +1,41 @@
+version: 2
+# One grouped PR per ecosystem (minor + patch together), at most 3 open per
+# entry, so Dependabot never queues a pile of CI runs on the shared runners.
+# github-actions and docker are monthly. Fold Dependabot PRs into the repo's
+# next bundle PR rather than merging them one by one.
+updates:
+  - package-ecosystem: github-actions
+    rebase-strategy: disabled
+    directory: /
+    schedule:
+      interval: monthly
+      time: "09:00"
+      timezone: Asia/Bangkok
+    open-pull-requests-limit: 3
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    rebase-strategy: disabled
+    directory: /runner
+    schedule:
+      interval: monthly
+      time: "09:00"
+      timezone: Asia/Bangkok
+    open-pull-requests-limit: 3
+    groups:
+      docker_images:
+        patterns: ["*"]
+
+  - package-ecosystem: docker-compose
+    rebase-strategy: disabled
+    directory: /runner
+    schedule:
+      interval: monthly
+      time: "09:00"
+      timezone: Asia/Bangkok
+    open-pull-requests-limit: 3
+    groups:
+      docker_compose_images:
+        patterns: ["*"]
