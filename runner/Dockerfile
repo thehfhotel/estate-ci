@@ -6,7 +6,7 @@
 # self-update stays ENABLED at container run time (entrypoint.sh execs
 # run.sh, never --disableupdate), so this pin only sets the FLOOR version;
 # the running binary drifts upward on its own between image rebuilds.
-FROM ghcr.io/actions/actions-runner:2.337.0
+FROM ghcr.io/actions/actions-runner:2.339.1
 
 USER root
 
